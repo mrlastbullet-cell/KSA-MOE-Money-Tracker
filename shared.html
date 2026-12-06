@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="my">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ငွေစာရင်း — အဖွဲ့လိုက်</title>
+<style>
+:root{font-family:system-ui,"Noto Sans Myanmar",sans-serif;color:#12302f;background:#eef3f1}*{box-sizing:border-box}body{margin:0}header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 16px;background:#12302f;color:#fff;flex-wrap:wrap}h1{font-size:1.1rem;margin:0}button,input{font:inherit;min-height:42px;border-radius:8px;padding:8px 12px}button{border:0;background:#16795f;color:white;cursor:pointer;font-weight:600}input{border:1px solid #d3dfdb;background:#fff;color:#12302f;width:100%;margin:4px 0 12px}#login{max-width:440px;margin:10vh auto;background:white;padding:22px;border-radius:14px;box-shadow:0 4px 24px #12302f20}#login h2{margin-top:0}#status{white-space:pre-line;color:#5b706d;font-size:.92rem;margin:8px 0}#status.error{color:#b03a5b}#workspace{display:none}iframe{display:block;width:100%;height:calc(100vh - 64px);border:0;background:#eef3f1}.hint{font-size:.86rem;color:#5b706d}
+</style>
+</head>
+<body>
+<section id="login">
+  <h2>အဖွဲ့လိုက် ငွေစာရင်း</h2>
+  <p class="hint">Firebase မှာ ခွင့်ပြုထားတဲ့ Email/Password အကောင့်နဲ့ ဝင်ပါ။ အကောင့်အသစ်ဖန်တီးခြင်းကို ဒီစာမျက်နှာက မပေးပါ။</p>
+  <form id="loginForm">
+    <label for="email">Email</label><input id="email" type="email" autocomplete="username" required>
+    <label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required>
+    <button id="loginButton" type="submit">ဝင်မည်</button>
+  </form>
+  <p id="status" role="status">ချိတ်ဆက်ရန် အကောင့်ဝင်ပါ။</p>
+</section>
+<section id="workspace">
+  <header><h1>အဖွဲ့လိုက် ငွေစာရင်း</h1><span id="userLabel"></span><button id="logout" type="button">ထွက်မည်</button></header>
+  <iframe id="app" title="ငွေစာရင်း app" src="./%E1%80%84%E1%80%BD%E1%80%B1%E1%80%85%E1%80%AC%E1%80%9B%E1%80%84%E1%80%BA%E1%80%B8.html"></iframe>
+</section>
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+import { getFirestore, doc, getDoc, setDoc, onSnapshot, serverTimestamp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
+
+// Firebase Console > Project settings > Your apps. This is the web config provided by the project owner.
+const firebaseConfig = {
+  apiKey: 'AIzaSyB0cPCd3bMn7MF9VKiBuvGZTCBMRieRrPM',
+  authDomain: 'my-budget-planner-70cd0.firebaseapp.com',
+  projectId: 'my-budget-planner-70cd0',
+  storageBucket: 'my-budget-planner-70cd0.firebasestorage.app',
+  messagingSenderId: '995350064989',
+  appId: '1:995350064989:web:248c18869493b45d9b82b4',
+  measurementId: 'G-LW0EJRXKGS'
+};
+const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getFirestore(app);
+const $ = s => document.querySelector(s);
+const sources = [
+  { collection: 'ledger', storage: 'mmk-ledger-v1', backup: 'mmk-ledger-v1-bak', fallback: [] },
+  { collection: 'debts', storage: 'mmk-debts-v1', backup: 'mmk-debts-v1-bak', fallback: [] },
+  { collection: 'categories', storage: 'mmk-cats-v1', backup: 'mmk-cats-v1-bak', fallback: { out: [], in: [] } }
+];
+let unsubscribers = [], debounceTimers = new Map(), lastCloud = new Map(), activeUid = null;
+function status(text, error = false) { $('#status').textContent = text; $('#status').classList.toggle('error', error); }
+function localPayload(s) {
+  try {
+    const primary = localStorage.getItem(s.storage), backup = localStorage.getItem(s.backup);
+    const raw = primary || backup;
+    return raw ? JSON.parse(raw) : s.fallback;
+  } catch { return s.fallback; }
+}
+function saveLocal(s, payload) {
+  const raw = JSON.stringify(payload);
+  if (localStorage.getItem(s.storage) !== raw) localStorage.setItem(s.storage, raw);
+  if (localStorage.getItem(s.backup) !== raw) localStorage.setItem(s.backup, raw);
+}
+function stopSync() {
+  unsubscribers.forEach(fn => fn()); unsubscribers = [];
+  debounceTimers.forEach(clearTimeout); debounceTimers.clear(); lastCloud.clear(); activeUid = null;
+}
+function errorText(err) {
+  if (err?.code === 'permission-denied') return 'ဝင်ခွင့်မရပါ။ Authentication > Users မှ UID ကိုယူပြီး Firestore ရဲ့ members collection ထဲ document ID အဖြစ် ထည့်ထားကြောင်း စစ်ပါ။';
+  if (err?.code === 'auth/unauthorized-domain') return 'ဒီ website domain ကို Firebase Authentication > Settings > Authorized domains ထဲ ထည့်ပါ။';
+  if (err?.code === 'auth/invalid-credential') return 'Email သို့မဟုတ် password မမှန်ပါ။';
+  return 'Firebase ချိတ်ဆက်မှု မအောင်မြင်ပါ: ' + (err?.message || String(err));
+}
+async function startSync(user) {
+  stopSync(); activeUid = user.uid;
+  $('#userLabel').textContent = user.email || 'ဝင်ထားသည်';
+  $('#login').style.display = 'none'; $('#workspace').style.display = 'block';
+  status('Cloud data ကို ချိတ်ဆက်နေသည်...');
+  try {
+    for (const s of sources) {
+      const ref = doc(db, s.collection, 'shared');
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        // First setup: seed each shared document from this browser's existing app data.
+        const payload = localPayload(s);
+        await setDoc(ref, { payload, updatedAt: serverTimestamp(), updatedBy: user.uid });
+        lastCloud.set(s.storage, JSON.stringify(payload));
+      } else {
+        const payload = snap.data().payload;
+        if (payload !== undefined) {
+          saveLocal(s, payload);
+          lastCloud.set(s.storage, JSON.stringify(payload));
+        }
+      }
+      const unsub = onSnapshot(ref, docSnap => {
+        if (!docSnap.exists()) return;
+        const payload = docSnap.data().payload;
+        if (payload === undefined) return;
+        const raw = JSON.stringify(payload);
+        lastCloud.set(s.storage, raw);
+        saveLocal(s, payload);
+        status('Cloud sync အလုပ်လုပ်နေသည်။ ဒေတာအားလုံးကို အဖွဲ့ဝင်များနှင့် မျှဝေထားသည်။');
+      }, err => status(errorText(err), true));
+      unsubscribers.push(unsub);
+    }
+    status('Cloud sync အလုပ်လုပ်နေသည်။ အဖွဲ့ဝင်အားလုံးက တူညီသောစာရင်းကို မြင်ရပါမည်။');
+  } catch (err) {
+    stopSync(); $('#workspace').style.display = 'none'; $('#login').style.display = 'block';
+    status(errorText(err), true);
+  }
+}
+function queueCloudSave(s) {
+  if (!activeUid) return;
+  clearTimeout(debounceTimers.get(s.storage));
+  debounceTimers.set(s.storage, setTimeout(async () => {
+    try {
+      const payload = localPayload(s), raw = JSON.stringify(payload);
+      if (raw === lastCloud.get(s.storage)) return;
+      await setDoc(doc(db, s.collection, 'shared'), { payload, updatedAt: serverTimestamp(), updatedBy: activeUid });
+      lastCloud.set(s.storage, raw);
+      status('Cloud သို့ သိမ်းပြီးပါပြီ။');
+    } catch (err) { status(errorText(err), true); }
+  }, 400));
+}
+// The embedded app and this page share origin/localStorage. Storage events bridge its existing local data layer to Firestore.
+window.addEventListener('storage', ev => {
+  const s = sources.find(x => x.storage === ev.key || x.backup === ev.key);
+  if (s) queueCloudSave(s);
+});
+// Also detect local writes from the embedded app if a browser does not dispatch the expected storage event.
+setInterval(() => sources.forEach(queueCloudSave), 2500);
+$('#loginForm').addEventListener('submit', async ev => {
+  ev.preventDefault(); const button = $('#loginButton'); button.disabled = true;
+  try { await signInWithEmailAndPassword(auth, $('#email').value.trim(), $('#password').value); }
+  catch (err) { status(errorText(err), true); }
+  finally { button.disabled = false; }
+});
+$('#logout').addEventListener('click', () => signOut(auth));
+onAuthStateChanged(auth, user => {
+  if (user) void startSync(user);
+  else { stopSync(); $('#workspace').style.display = 'none'; $('#login').style.display = 'block'; status('ချိတ်ဆက်ရန် အကောင့်ဝင်ပါ။'); }
+});
+</script>
+</body>
+</html>
